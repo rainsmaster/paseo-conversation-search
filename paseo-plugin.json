@@ -1,0 +1,21 @@
+{
+  "id": "conversation-search",
+  "name": "Conversation search",
+  "description": "Search every Claude Code, Codex and Kimi Code conversation on the host, including archived workspaces and CLI sessions.",
+  "icon": "assets/icon.png",
+  "media": ["assets/screenshot-en.png"],
+  "translations": {
+    "ko": {
+      "name": "대화 검색",
+      "description": "호스트의 모든 Claude Code, Codex, Kimi Code 대화를 보관한 작업과 CLI 대화까지 찾습니다."
+    },
+    "zh-CN": {
+      "name": "对话搜索",
+      "description": "搜索主机上所有 Claude Code、Codex 和 Kimi Code 对话，包括已归档的工作区和命令行会话。",
+      "media": ["assets/screenshot-zh-CN.png"]
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}
