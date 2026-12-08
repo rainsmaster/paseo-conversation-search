@@ -23,7 +23,7 @@ export default function contribute(client: PluginClientContext) {
     id: "search",
     title,
     icon: ICON,
-    keywords: ["search", "find", "history", "transcript", "claude", "codex", "kimi"],
+    keywords: ["search", "find", "conversation", "chat", "history", "transcript", "messages", "claude", "codex", "kimi", "대화기록", "채팅기록", "对话记录", "聊天记录", "历史记录"],
     context: "global",
     onSelect: () => open(),
   });

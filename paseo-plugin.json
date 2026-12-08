@@ -1,18 +1,19 @@
 {
   "id": "conversation-search",
   "name": "Conversation search",
-  "description": "Search every Claude Code, Codex and Kimi Code conversation on the host, including archived workspaces and CLI sessions.",
+  "description": "Search past messages, both prompts and replies, in the chat history of every Claude Code, Codex and Kimi Code conversation on the host, including archived workspaces and sessions started in a terminal.",
   "icon": "assets/icon.png",
-  "media": ["assets/screenshot-en.png"],
+  "media": ["assets/screenshot-en.png", "assets/screenshot-en-filters.png", "assets/screenshot-en-command.png"],
   "translations": {
     "ko": {
-      "name": "대화 검색",
-      "description": "호스트의 모든 Claude Code, Codex, Kimi Code 대화를 보관한 작업과 CLI 대화까지 찾습니다."
+      "name": "대화 검색(Conversation search)",
+      "description": "호스트의 모든 Claude Code, Codex, Kimi Code 대화 기록(채팅 내역)에서 보관한 작업과 터미널에서 연 대화까지 지난 지시와 답변을 찾습니다.",
+      "media": ["assets/screenshot-ko.png", "assets/screenshot-ko-filters.png", "assets/screenshot-ko-command.png"]
     },
     "zh-CN": {
-      "name": "对话搜索",
-      "description": "搜索主机上所有 Claude Code、Codex 和 Kimi Code 对话，包括已归档的工作区和命令行会话。",
-      "media": ["assets/screenshot-zh-CN.png"]
+      "name": "对话搜索（Conversation search）",
+      "description": "在主机上所有 Claude Code、Codex 和 Kimi Code 的对话记录（聊天记录）中搜索以往的提示和回复，包括已归档的工作区和在终端中启动的会话。",
+      "media": ["assets/screenshot-zh-CN.png", "assets/screenshot-zh-CN-filters.png", "assets/screenshot-zh-CN-command.png"]
     }
   },
   "requirements": {

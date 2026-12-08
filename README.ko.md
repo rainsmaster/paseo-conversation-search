@@ -4,7 +4,7 @@
 
 호스트에 있는 Claude Code, Codex, Kimi Code 대화에서 지시와 답변을 찾는 [Paseo](https://paseo.sh) 플러그인입니다. 지금 작업과 보관한 작업의 Paseo 에이전트, 터미널에서 연 대화를 함께 찾습니다.
 
-![retry 검색 결과](assets/screenshot-en.png)
+![retry 검색 결과](assets/screenshot-ko.png)
 
 ## 기능
 
