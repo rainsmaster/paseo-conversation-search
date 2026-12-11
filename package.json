@@ -2,7 +2,7 @@
   "name": "paseo-conversation-search",
   "version": "0.1.0",
   "private": true,
-  "description": "Search every Claude Code, Codex and Kimi conversation on the Paseo host, including archived and CLI sessions.",
+  "description": "Search past messages, both prompts and replies, in the chat history of every Claude Code, Codex and Kimi Code conversation on the host, including archived workspaces and sessions started in a terminal, and let agents search it too.",
   "license": "MIT",
   "author": "rainsmaster",
   "repository": {

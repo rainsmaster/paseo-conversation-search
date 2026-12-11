@@ -10,6 +10,10 @@ export interface Search {
   tools: Tool[];
   period: (typeof PERIODS)[number];
   who: Filters["who"];
+  /** Empty for any folder. */
+  folder: string;
+  /** Only with who "all". */
+  output: boolean;
 }
 
 export function searchOf(params: PluginScreenParams): Search {
@@ -19,18 +23,22 @@ export function searchOf(params: PluginScreenParams): Search {
     tools: tools.length > 0 ? tools : [...TOOLS],
     period: PERIODS.find((period) => period === params.period) ?? "any",
     who: WHO.find((who) => who === params.who) ?? "all",
+    folder: params.folder ?? "",
+    output: params.output === "1",
   };
 }
 
 /** RPC input. The period start is taken when the request runs. */
-export const filtersOf = ({ query, tools, period, who }: Search): Filters => ({ query, tools, since: sinceOf(period), who });
+export const filtersOf = ({ query, tools, period, who, folder, output }: Search): Filters => ({ query, tools, since: sinceOf(period), who, folder, output });
 
-export function paramsOf({ query, tools, period, who }: Search): PluginScreenParams {
+export function paramsOf({ query, tools, period, who, folder, output }: Search): PluginScreenParams {
   return {
     ...(query ? { q: query } : {}),
     ...(tools.length < TOOLS.length ? { tools: tools.join(",") } : {}),
     ...(period !== "any" ? { period } : {}),
     ...(who !== "all" ? { who } : {}),
+    ...(folder ? { folder } : {}),
+    ...(output ? { output: "1" } : {}),
   };
 }
 

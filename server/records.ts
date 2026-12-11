@@ -1,6 +1,6 @@
-import { open, readFile } from "node:fs/promises";
+import { type FileHandle, open, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { Filters, Hit } from "../shared/rpc.ts";
+import type { Filters, Hit, Who } from "../shared/rpc.ts";
 
 // Reads the JSON Lines records that Claude Code 2.1.296 to 2.1.337, Codex 0.119 to 0.170 and Kimi Code CLI 2.8 write.
 // Only this file knows those formats.
@@ -8,22 +8,31 @@ import type { Filters, Hit } from "../shared/rpc.ts";
 interface Block {
   type: string;
   text?: string;
+  /** A Claude tool result. */
+  content?: string | Block[];
 }
 
-/** A message a person sent or an answer the agent wrote. */
+/** A message a person sent, an answer the agent wrote, or what a tool gave back. */
 export interface Saying {
-  who: Hit["who"];
+  who: Who;
   at: number;
   text: string;
 }
+
+/** A match in one record. */
+export type Excerpt = Pick<Hit, "who" | "at" | "parts">;
 
 /** Reads one record line. Returns null for every other kind of line. */
 export type Reader = (line: Buffer) => Saying | null;
 
 /** What a search looks for, prepared once per request. */
 export interface Match {
-  /** Lower-case words and phrases that must all be in one message. */
-  terms: string[];
+  /** Lower-case words and phrases. A message holds at least one of each group. */
+  groups: string[][];
+  /** A message holding any of these is left out. */
+  not: string[];
+  /** Finds every term of the groups, to start an excerpt at the first one and mark them. */
+  marks: RegExp;
   who: Filters["who"];
   since: number;
 }
@@ -34,21 +43,81 @@ const EXCERPT_LIMIT = 300;
 /** Chunks read from the end to find a Claude record's title, about 8 MB. */
 const TITLE_CHUNKS = 2;
 
-/** Splits a query into lower-case words and "quoted phrases". Null when nothing is left to find. */
+/**
+ * Splits a query into lower-case words and "quoted phrases". An unquoted upper-case OR after a term joins the next
+ * term to it, so either matches. A term after one "-" leaves out messages that hold it, and "--force" stays a word.
+ * Null when nothing is left to find.
+ */
 export function matchOf({ query, who, since }: Pick<Filters, "query" | "who" | "since">): Match | null {
-  const terms = Array.from(query.matchAll(/"([^"]*)"?|(\S+)/g), ([, phrase, word]) => (phrase ?? word).replace(/\s+/g, " ").trim().toLowerCase());
-  const kept = terms.filter(Boolean);
-  return kept.length > 0 ? { terms: kept, who, since } : null;
+  const groups: string[][] = [];
+  const not: string[] = [];
+  let last: "none" | "term" | "not" = "none";
+  let either = false;
+  for (const [, minus, phrase, word] of query.matchAll(/(-(?=[^\s-]))?(?:"([^"]*)"?|(\S+))/g)) {
+    // An OR after a left-out term has nothing to join, so the terms around it are all needed.
+    if (word === "OR" && !minus && last !== "none") {
+      either = last === "term";
+      continue;
+    }
+    const term = (phrase ?? word ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (!term) continue;
+    if (minus) not.push(term);
+    else if (either) groups.at(-1)?.push(term);
+    else groups.push([term]);
+    last = minus ? "not" : "term";
+    either = false;
+  }
+  if (groups.length === 0) return null;
+  // Longer terms first, so "deploys" is marked whole when "deploy" is a term too.
+  const terms = groups.flat().sort((a, b) => b.length - a.length);
+  return { groups, not, who, since, marks: new RegExp(`(${terms.map((term) => anyCase(term, quote)).join("|")})`, "gu") };
 }
 
-/** Messages in one record that contain every term, newest first, up to `limit`. */
-export async function findTalk(path: string, match: Match, read: Reader, limit: number, size = CHUNK): Promise<Hit[]> {
-  const hits: Hit[] = [];
-  const { terms, who, since } = match;
-  const marks = new RegExp(`(${terms.map((term) => anyCase(term, quote)).join("|")})`, "gu");
-  // Only lines holding the longest word are parsed.
-  const longest = terms.flatMap((term) => term.split(" ")).reduce((a, b) => (b.length > a.length ? b : a), "");
-  const raw = new RegExp(bytesPattern(longest), "g");
+function holds(text: string, { groups, not }: Match): boolean {
+  const lower = text.toLowerCase();
+  return groups.every((group) => group.some((term) => lower.includes(term))) && !not.some((term) => lower.includes(term));
+}
+
+/** Messages that hold the match, newest first, up to `limit`. `sayings` come newest first. */
+async function collect(sayings: Iterable<Saying> | AsyncIterable<Saying>, match: Match, limit: number): Promise<Excerpt[]> {
+  const found: Excerpt[] = [];
+  for await (const said of sayings) {
+    if (match.who !== "all" && said.who !== match.who) continue;
+    // ponytail: assumes records are in time order, so the first message older than `since` ends the search
+    if (said.at < match.since) break;
+    if (!holds(said.text, match)) continue;
+    const first = said.text.search(match.marks);
+    const excerpt = first > 40 ? `…${said.text.slice(first - 24, first + EXCERPT_LIMIT)}` : said.text.slice(0, EXCERPT_LIMIT);
+    found.push({ who: said.who, at: said.at, parts: excerpt.split(match.marks) });
+    if (found.length === limit) break;
+  }
+  return found;
+}
+
+/** Messages in one record that hold the match, newest first, up to `limit`. Reads the file each time. */
+export function findTalk(path: string, match: Match, read: Reader, limit: number, size = CHUNK): Promise<Excerpt[]> {
+  return collect(scan(path, match, read, size), match, limit);
+}
+
+/** Like `findTalk`, through the messages kept in memory. */
+export async function findMessages(path: string, match: Match, read: Reader, limit: number, size = CHUNK): Promise<Excerpt[]> {
+  return collect(newestFirst(await messagesOf(path, read, size)), match, limit);
+}
+
+function* newestFirst<T>(items: readonly T[]): Generator<T> {
+  // Lines added meanwhile go after `length`, so they are not seen.
+  for (let at = items.length - 1; at >= 0; at -= 1) yield items[at] as T;
+}
+
+const longestWord = (term: string) => term.split(" ").reduce((a, b) => (b.length > a.length ? b : a), "");
+
+/** Sayings of one record, newest first. Only lines holding a word of the match are parsed. */
+async function* scan(path: string, match: Match, read: Reader, size: number): AsyncGenerator<Saying> {
+  // Every match holds a term of each group, so one group is enough to pick lines: the one whose weakest term, by its
+  // longest word, is longest.
+  const shortest = (group: string[]) => Math.min(...group.map((term) => longestWord(term).length));
+  const group = match.groups.reduce((best, next) => (shortest(next) > shortest(best) ? next : best));
+  const raw = new RegExp(group.map((term) => bytesPattern(longestWord(term))).join("|"), "g");
   for await (const chunk of chunksFromEnd(path, size)) {
     const text = chunk.toString("latin1");
     const lines: Buffer[] = [];
@@ -60,19 +129,108 @@ export async function findTalk(path: string, match: Match, read: Reader, limit: 
       raw.lastIndex = end;
     }
     for (const line of lines.reverse()) {
-      const said = read(line);
-      if (!said || (who !== "all" && said.who !== who)) continue;
-      // ponytail: assumes records are in time order, so the first older match ends the search
-      if (said.at < since) return hits;
-      const lower = said.text.toLowerCase();
-      if (!terms.every((term) => lower.includes(term))) continue;
-      const first = said.text.search(marks);
-      const excerpt = first > 40 ? `…${said.text.slice(first - 24, first + EXCERPT_LIMIT)}` : said.text.slice(0, EXCERPT_LIMIT);
-      hits.push({ who: said.who, at: said.at, parts: excerpt.split(marks) });
-      if (hits.length === limit) return hits;
+      const said = readSafely(read, line);
+      if (said) yield said;
     }
   }
-  return hits;
+}
+
+interface Cached {
+  size: number;
+  mtimeMs: number;
+  /** Where the next read starts, after the last whole line. */
+  offset: number;
+  /** The bytes just before `offset`, to tell a record that grew from one written again. */
+  edge: Buffer;
+  /** Oldest first. */
+  sayings: Saying[];
+}
+
+// ponytail: no size limit. Prompts and replies are small next to tool output, about 11 MB for 16,000 messages when
+// this was written. Drop the least used records first if memory runs short.
+const cache = new Map<string, Promise<Cached>>();
+
+/**
+ * Prompts and answers of a record, oldest first, kept in memory. The CLIs only add lines to their records, so a later
+ * call reads only the lines added since. The cache is keyed by path, so a path must always be read with one reader.
+ */
+export function messagesOf(path: string, read: Reader, size = CHUNK): Promise<readonly Saying[]> {
+  // Calls for one record wait for each other, so no line is added twice. A failed read starts again from the top.
+  const next = (cache.get(path) ?? Promise.resolve(null)).catch(() => null).then((old) => refreshed(path, read, old, size));
+  cache.set(path, next);
+  return next.then(({ sayings }) => sayings);
+}
+
+/** Forgets records not in `paths`, such as ones Codex moved to its archive. */
+export function forgetOthers(paths: ReadonlySet<string>): void {
+  for (const path of cache.keys()) if (!paths.has(path)) cache.delete(path);
+}
+
+/** Bytes before the read position that are compared to tell a grown record from a rewritten one. */
+const EDGE = 64;
+
+async function refreshed(path: string, read: Reader, old: Cached | null, chunk: number): Promise<Cached> {
+  const file = await open(path);
+  try {
+    const { size, mtimeMs } = await file.stat();
+    if (old && old.size === size && old.mtimeMs === mtimeMs) return old;
+    // A record that got shorter, or whose bytes before the last read position changed, was written again.
+    const added = old !== null && size >= old.offset && (await bytesAt(file, old.offset - old.edge.length, old.edge.length)).equals(old.edge);
+    const sayings = added ? old.sayings : [];
+    const offset = await eachLine(
+      file,
+      added ? old.offset : 0,
+      (line) => {
+        const said = readSafely(read, line);
+        if (said) sayings.push(said);
+      },
+      chunk,
+    );
+    return { size, mtimeMs, offset, edge: await bytesAt(file, Math.max(0, offset - EDGE), Math.min(EDGE, offset)), sayings };
+  } finally {
+    await file.close();
+  }
+}
+
+async function bytesAt(file: FileHandle, position: number, length: number): Promise<Buffer> {
+  // Some Node versions refuse to read into an empty buffer.
+  if (length === 0) return Buffer.alloc(0);
+  const bytes = Buffer.alloc(length);
+  const { bytesRead } = await file.read(bytes, 0, length, position);
+  return bytes.subarray(0, bytesRead);
+}
+
+/**
+ * Calls `each` for every line from `from` on, and returns where the next read starts. A line counts once its line
+ * break is written, so a last line still being written is read on a later call. The CLIs end every line with one.
+ */
+async function eachLine(file: FileHandle, from: number, each: (line: Buffer) => void, size: number): Promise<number> {
+  let at = from;
+  let rest = Buffer.alloc(0);
+  for (;;) {
+    const chunk = Buffer.allocUnsafe(size);
+    const { bytesRead } = await file.read(chunk, 0, size, at);
+    if (bytesRead === 0) return at - rest.length;
+    at += bytesRead;
+    const data = rest.length > 0 ? Buffer.concat([rest, chunk.subarray(0, bytesRead)]) : chunk.subarray(0, bytesRead);
+    let start = 0;
+    for (let end = data.indexOf(NEWLINE); end >= 0; end = data.indexOf(NEWLINE, start)) {
+      each(data.subarray(start, end));
+      start = end + 1;
+    }
+    rest = data.subarray(start);
+  }
+}
+
+/** Sayings written before, at and after `at`, each oldest first. */
+export function around<T extends { at: number }>(sayings: readonly T[], at: number, count: number) {
+  // Claude Code writes a prompt queued while it worked after the later reply, so a saying at `at` is looked for first.
+  const exact = sayings.findIndex((said) => said.at === at);
+  const found = exact >= 0 ? exact : sayings.findIndex((said) => said.at > at);
+  const start = found < 0 ? sayings.length : found;
+  let end = start;
+  while (end < sayings.length && sayings[end]?.at === at) end += 1;
+  return { before: sayings.slice(Math.max(0, start - count), start), self: sayings.slice(start, end), after: sayings.slice(end, end + count) };
 }
 
 const quote = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -114,7 +272,7 @@ export function bytesPattern(word: string): string {
   return anyCase(word, (text) => quote(Buffer.from(JSON.stringify(text).slice(1, -1)).toString("latin1")));
 }
 
-/** Yields chunks of whole lines from the end of the file. Records can pass 200 MB, so they are never read whole. */
+/** Yields chunks of whole lines from the end of the file. Records can pass 200 MB, so they are never held in memory whole. */
 async function* chunksFromEnd(path: string, size: number): AsyncGenerator<Buffer> {
   const file = await open(path);
   try {
@@ -141,13 +299,23 @@ const parse = <T>(line: Buffer | string): T | null => {
   try {
     return JSON.parse(line.toString());
   } catch {
-    // The last line can be half written.
+    // A line that is not JSON, such as a last line still being written, is skipped.
     return null;
   }
 };
 
+/** A line in a shape the readers do not expect is skipped like one that is not JSON, so it cannot fail every search. */
+function readSafely(read: Reader, line: Buffer): Saying | null {
+  try {
+    return read(line);
+  } catch {
+    return null;
+  }
+}
+
+/** Text blocks of a message. Codex names them input_text and output_text in some places. */
 const textOf = (content: string | Block[] = "") =>
-  typeof content === "string" ? content : content.map((block) => (block.type.toLowerCase() === "text" ? block.text : "")).join("\n");
+  typeof content === "string" ? content : content.map((block) => (/^(?:input_|output_)?text$/i.test(block.type) ? block.text : "")).join("\n");
 
 const said = (who: Saying["who"], at: number, text: string): Saying | null => (text ? { who, at, text } : null);
 
@@ -167,8 +335,11 @@ interface ClaudeItem {
 }
 
 export function readClaude(line: Buffer): Saying | null {
-  // Tool results can be several MB per line, so they are skipped before parsing.
-  const wanted = line.includes('"type":"user"') ? !line.includes('"tool_use_id":') : line.includes('"type":"assistant"') || line.includes('"queued_command"');
+  // Tool results can be several MB per line, and many answer lines hold only tool calls, so both are skipped before
+  // parsing. Claude Code writes JSON without spaces.
+  const wanted = line.includes('"type":"user"')
+    ? !line.includes('"tool_use_id":')
+    : (line.includes('"type":"assistant"') && line.includes('"type":"text"')) || line.includes('"queued_command"');
   const item = wanted ? parse<ClaudeItem>(line) : null;
   if (!item || item.isSidechain) return null;
   const at = Date.parse(item.timestamp) || 0;
@@ -177,6 +348,16 @@ export function readClaude(line: Buffer): Saying | null {
   // Claude Code writes these answers itself. Only its error notices are worth finding.
   if (model === "<synthetic>" && !item.isApiErrorMessage) return null;
   return said("answer", at, plain(textOf(content)));
+}
+
+/** Output of commands and other tools that Claude Code gave back to the model. */
+export function readClaudeOutput(line: Buffer): Saying | null {
+  if (!line.includes('"tool_use_id":')) return null;
+  const item = parse<ClaudeItem>(line);
+  const content = item?.message?.content;
+  if (!item || item.isSidechain || item.type !== "user" || !Array.isArray(content)) return null;
+  const text = content.map((block) => (block.type === "tool_result" ? textOf(block.content) : "")).join("\n");
+  return said("output", Date.parse(item.timestamp) || 0, plain(text));
 }
 
 /** Text a person or another agent sent. Empty for lines Claude Code added, built-in slash commands and bash mode. */
@@ -204,7 +385,8 @@ interface CodexItem {
   payload?: {
     type?: string;
     message?: string;
-    item?: { type?: string; content?: Block[] };
+    output?: string | Block[];
+    item?: { type?: string; content?: Block[]; aggregated_output?: string; result?: { content?: Block[] } | null };
     id?: string;
     cwd?: string;
     source?: unknown;
@@ -227,11 +409,27 @@ export function readCodex(line: Buffer): Saying | null {
   return null;
 }
 
+/** Output of commands and other tools in a Codex record. */
+export function readCodexOutput(line: Buffer): Saying | null {
+  const kinds = ['"type":"function_call_output"', '"type":"custom_tool_call_output"', '"type":"CommandExecution"', '"type":"McpToolCall"'];
+  const item = kinds.some((kind) => line.includes(kind)) ? parse<CodexItem>(line) : null;
+  const { type, output = "", item: entry } = item?.payload ?? {};
+  const at = Date.parse(item?.timestamp ?? "") || 0;
+  // What the model read back.
+  if (item?.type === "response_item" && (type === "function_call_output" || type === "custom_tool_call_output")) return said("output", at, plain(textOf(output)));
+  // From Codex 0.147, commands and MCP tool calls are also written as item_completed events, so one command's output
+  // can match twice.
+  if (type !== "item_completed") return null;
+  if (entry?.type === "CommandExecution") return said("output", at, plain(entry.aggregated_output ?? ""));
+  if (entry?.type === "McpToolCall") return said("output", at, plain(textOf(entry.result?.content)));
+  return null;
+}
+
 interface KimiItem {
   type: string;
   time?: number;
   message?: { role?: string; origin?: { kind?: string }; content?: Block[] };
-  event?: { type?: string; part?: Block };
+  event?: { type?: string; part?: Block; result?: { output?: string | Block[] } };
 }
 
 export function readKimi(line: Buffer): Saying | null {
@@ -247,6 +445,15 @@ export function readKimi(line: Buffer): Saying | null {
   const { type, part } = item?.event ?? {};
   if (item?.type !== "context.append_loop_event" || type !== "content.part" || part?.type !== "text") return null;
   return said("answer", at, plain(part.text ?? ""));
+}
+
+/** Output of tools in a Kimi record. */
+export function readKimiOutput(line: Buffer): Saying | null {
+  if (!line.includes('"type":"tool.result"')) return null;
+  const item = parse<KimiItem>(line);
+  const { type, result } = item?.event ?? {};
+  if (item?.type !== "context.append_loop_event" || type !== "tool.result") return null;
+  return said("output", item.time ?? 0, plain(textOf(result?.output)));
 }
 
 export interface About {
@@ -327,7 +534,7 @@ function withoutNotices(text: string): string {
   return parts.filter((_, at) => at % 2 === 0 && /^(user|agent)-message$/.test(parts[at + 1] ?? "user-message")).join("\n");
 }
 
-/** Strips Markdown marks and line breaks into one line. */
+/** One line without line breaks, code fences, table bars, headings, quotes, bold marks, inline code marks and link addresses. */
 function plain(text: string): string {
   return text
     .replace(/<\/?pasted_content[^>]*>/g, " ")

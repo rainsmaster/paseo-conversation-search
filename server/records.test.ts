@@ -1,10 +1,28 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { Filters } from "../shared/rpc.ts";
-import { aboutClaude, aboutCodex, aboutKimi, codexTitles, findTalk, matchOf, type Reader, readClaude, readCodex, readKimi } from "./records.ts";
+import {
+  aboutClaude,
+  aboutCodex,
+  aboutKimi,
+  around,
+  codexTitles,
+  type Excerpt,
+  findMessages,
+  findTalk,
+  matchOf,
+  messagesOf,
+  type Reader,
+  readClaude,
+  readClaudeOutput,
+  readCodex,
+  readCodexOutput,
+  readKimi,
+  readKimiOutput,
+} from "./records.ts";
 
 const folder = await mkdtemp(join(tmpdir(), "conversation-search-"));
 after(() => rm(folder, { recursive: true }));
@@ -57,18 +75,44 @@ const matching = (query: string, filters: Partial<Filters> = {}) => {
   assert.ok(match, query);
   return match;
 };
-/** Found messages as `who text`, newest first. */
+const shown = (hits: Excerpt[]) => hits.map((hit) => `${hit.who} ${hit.parts.join("")}`);
+/** Found messages as `who text`, newest first. Reading the file and reading through memory must find the same. */
 const found = async (
   path: string,
   query: string,
   { read = readClaude, limit = 3, size, ...filters }: Partial<Filters> & { read?: Reader; limit?: number; size?: number } = {},
-) => (await findTalk(path, matching(query, filters), read, limit, size)).map((hit) => `${hit.who} ${hit.parts.join("")}`);
+) => {
+  const match = matching(query, filters);
+  const scanned = shown(await findTalk(path, match, read, limit, size));
+  assert.deepEqual(shown(await findMessages(path, match, read, limit, size)), scanned, "kept in memory");
+  return scanned;
+};
+/** Found tool output. It is only read from the file. */
+const outputs = async (path: string, query: string, read: Reader) => shown(await findTalk(path, matching(query), read, 10));
 
 test("query: words and quoted phrases, lower case", () => {
-  assert.deepEqual(matching('Deploy  "Release   Notes" jenkins')?.terms, ["deploy", "release notes", "jenkins"]);
-  assert.deepEqual(matching('"unfinished phrase')?.terms, ["unfinished phrase"]);
+  const groups = (query: string) => matching(query).groups;
+  assert.deepEqual(groups('Deploy  "Release   Notes" jenkins'), [["deploy"], ["release notes"], ["jenkins"]]);
+  assert.deepEqual(groups('"unfinished phrase'), [["unfinished phrase"]]);
   assert.equal(matchOf({ query: ' "" ', ...ANY }), null);
   assert.equal(matchOf({ query: "", ...ANY }), null);
+});
+
+test("query: OR between terms takes either, - leaves out", () => {
+  const groups = (query: string) => matching(query).groups;
+  assert.deepEqual(groups('deploy jenkins OR github OR "git lab"'), [["deploy"], ["jenkins", "github", "git lab"]]);
+  // Only an unquoted, upper case OR that follows a term joins.
+  assert.deepEqual(groups('OR deploy or "OR" build OR'), [["or"], ["deploy"], ["or"], ["or"], ["build"]]);
+  const match = matching('deploy -jenkins -"Dry  Run" "-v"');
+  assert.deepEqual([match.groups, match.not], [[["deploy"], ["-v"]], ["jenkins", "dry run"]]);
+  assert.equal(matchOf({ query: "-jenkins", ...ANY }), null);
+  // A command line option is a word, not a term to leave out.
+  assert.deepEqual([matching("git push --force").groups, matching("git push --force").not], [[["git"], ["push"], ["--force"]], []]);
+  assert.deepEqual(matching("--force").groups, [["--force"]]);
+  // An OR after a left-out term joins nothing.
+  const after = (query: string) => [matching(query).groups, matching(query).not];
+  assert.deepEqual(after("-jenkins OR github"), [[["github"]], ["jenkins"]]);
+  assert.deepEqual(after("deploy -jenkins OR github"), [[["deploy"], ["github"]], ["jenkins"]]);
 });
 
 test("claude: prompts people typed", async () => {
@@ -146,12 +190,49 @@ test("a half-written last line is skipped", async () => {
   assert.deepEqual(await found(await record([ask("probe"), answer("probe done")], half), "probe"), ["answer probe done", "ask probe"]);
 });
 
+test("a line in a shape the readers do not expect is skipped", async () => {
+  assert.deepEqual(await found(await record([ask(null, { note: "probe" }), ask("probe kept")]), "probe"), ["ask probe kept"]);
+});
+
 test("chunk size does not change the result", async () => {
-  const items = [ask("compare 날씨 results"), answer("filler ".repeat(40)), toolResult("날씨 ".repeat(50)), answer("날씨 rows 12")];
-  const path = await record([...items, ask("next"), answer(null)]);
-  const whole = await found(path, "날씨");
+  const items = [ask("compare 날씨 results"), answer("filler ".repeat(40)), toolResult("날씨 ".repeat(50)), answer("날씨 rows 12"), ask("next"), answer(null)];
+  const whole = await found(await record(items), "날씨");
   assert.deepEqual(whole, ["answer 날씨 rows 12", "ask compare 날씨 results"]);
-  for (const size of [7, 64, 257]) assert.deepEqual(await found(path, "날씨", { size }), whole, `${size} bytes`);
+  // Each size gets its own record, as a record is kept in memory after its first read.
+  for (const size of [7, 64, 257]) assert.deepEqual(await found(await record(items), "날씨", { size }), whole, `${size} bytes`);
+});
+
+test("memory: a later read takes only the lines added, and a record written again is read again", async () => {
+  const texts = async (path: string) => (await messagesOf(path, readClaude)).map(({ text }) => text);
+  const path = await record([ask("probe one")]);
+  const first = await messagesOf(path, readClaude);
+  const half = `${JSON.stringify(answer("probe half"))}\n`;
+  await appendFile(path, `${JSON.stringify(ask("probe two"))}\n${half.slice(0, 20)}`);
+  assert.equal(await messagesOf(path, readClaude), first, "the same list, grown");
+  assert.deepEqual(await texts(path), ["probe one", "probe two"]);
+  // A line is read once its line break is written.
+  await appendFile(path, half.slice(20));
+  assert.deepEqual(await texts(path), ["probe one", "probe two", "probe half"]);
+  const replaced = `${JSON.stringify(ask("probe replaced"))}\n${JSON.stringify(answer("probe written again"))}\n${"x".repeat(400)}\n`;
+  await writeFile(path, replaced);
+  assert.deepEqual(await texts(path), ["probe replaced", "probe written again"]);
+  // The same size as before, so only the bytes before the read position tell that it was written again.
+  const short = `${JSON.stringify(ask("short"))}\n`;
+  await writeFile(path, `${short}${"y".repeat(replaced.length - short.length - 1)}\n`);
+  // Keeps the test from depending on the file system's time resolution.
+  await utimes(path, new Date(), new Date(Date.now() + 5_000));
+  assert.deepEqual(await texts(path), ["short"]);
+});
+
+test("around: messages before, at and after a time", () => {
+  const said = [1, 2, 3, 3, 4, 5].map((at, index) => ({ at, index }));
+  assert.deepEqual(around(said, 3, 1), { before: [said[1]], self: [said[2], said[3]], after: [said[4]] });
+  assert.deepEqual(around(said, 2.5, 2), { before: [said[0], said[1]], self: [], after: [said[2], said[3]] });
+  assert.deepEqual(around(said, 9, 2), { before: [said[4], said[5]], self: [], after: [] });
+  assert.deepEqual(around(said, 0, 2), { before: [], self: [], after: [said[0], said[1]] });
+  // A prompt queued while the agent worked is written after the later reply.
+  const queuedLast = [1, 3, 2].map((at, index) => ({ at, index }));
+  assert.deepEqual(around(queuedLast, 2, 1), { before: [queuedLast[1]], self: [queuedLast[2]], after: [] });
 });
 
 test("search: every term in one message, any case, newest first", async () => {
@@ -174,6 +255,16 @@ test("search: every term in one message, any case, newest first", async () => {
   );
   assert.deepEqual(hits[1]?.parts, ["", "JENKINS", " ", "deploy", " 3"]);
   assert.ok((hits[0]?.at ?? 0) > (hits[1]?.at ?? 0));
+});
+
+test("search: OR takes either term, - leaves messages out", async () => {
+  const path = await record([ask("ci on jenkins"), ask("ci on github"), ask("ci by hand"), ask("ci on jenkins, dry run")]);
+  // The second group has the longer words, so lines are picked by "jenkins" or "github".
+  assert.deepEqual(await found(path, "ci jenkins OR github", { limit: 10 }), ["ask ci on jenkins, dry run", "ask ci on github", "ask ci on jenkins"]);
+  assert.deepEqual(await found(path, "ci -jenkins", { limit: 10 }), ["ask ci by hand", "ask ci on github"]);
+  assert.deepEqual(await found(path, 'jenkins -"DRY RUN"', { limit: 10 }), ["ask ci on jenkins"]);
+  const marks = await findTalk(await record([answer("deploys and deploy")]), matching("deploy deploys"), readClaude, 1);
+  assert.deepEqual(marks[0]?.parts, ["", "deploys", " and ", "deploy", ""]);
 });
 
 test("search: a quoted phrase matches its words together, in order", async () => {
@@ -212,6 +303,17 @@ test("search: symbols match as written", async () => {
 
 test("search: words only in tool results do not match", async () => {
   assert.deepEqual(await found(await record([ask("prompt"), toolResult("secretword"), answer("reply")]), "secretword"), []);
+});
+
+test("claude: tool output", async () => {
+  const image = { type: "image", source: { type: "base64", data: "AAAA" } };
+  const listed = {
+    type: "user",
+    timestamp: stamp(),
+    message: { role: "user", content: [{ tool_use_id: "t2", type: "tool_result", content: [{ type: "text", text: "probe listed" }, image] }] },
+  };
+  const path = await record([ask("probe ask"), toolResult("probe exit code 1"), listed, { ...toolResult("probe sidechain"), isSidechain: true }, answer("probe reply")]);
+  assert.deepEqual(await outputs(path, "probe", readClaudeOutput), ["output probe listed", "output probe exit code 1"]);
 });
 
 test("excerpts are one line and start a little before the match", async () => {
@@ -261,6 +363,11 @@ test("kimi: prompts people typed and answer text only", async () => {
   assert.deepEqual(await found(path, "probe", { read: readKimi }), ["answer probe count is 12", "ask probe sent while busy", "ask probe results"]);
 });
 
+test("kimi: tool output", async () => {
+  const path = await record([kimiAsk("probe ask"), kimiTool("probe tool result"), kimiPart("text", { text: "probe answer" })]);
+  assert.deepEqual(await outputs(path, "probe", readKimiOutput), ["output probe tool result"]);
+});
+
 test("kimi: Paseo notices are dropped, other agents' prompts kept", async () => {
   const mark = (kind: string, text: string) => `${text}\n\n<paseo-message kind="${kind}" message-id="m1" source-agent-id="a1" length="${text.length}"/>`;
   const path = await record([kimiAsk(mark("agent-notification", "Agent a1 probe finished.")), kimiAsk(mark("agent-message", "probe this"))]);
@@ -297,6 +404,24 @@ test("codex: prompts and answers in both formats", async () => {
     "ask probe new prompt",
     "answer probe old answer",
     "ask probe old prompt",
+  ]);
+});
+
+test("codex: tool output in both formats", async () => {
+  const result = (type: string, output: unknown) => ({ timestamp: stamp(), type: "response_item", payload: { type, call_id: "c1", output } });
+  const path = await record([
+    result("function_call_output", "probe exited with code 2"),
+    result("custom_tool_call_output", [{ type: "input_text", text: "probe script output" }]),
+    codexItem({ type: "CommandExecution", id: "c1", command: ["ls"], aggregated_output: "probe listing", exit_code: 0 }),
+    codexItem({ type: "McpToolCall", id: "m1", server: "s", tool: "t", result: { content: [{ type: "text", text: "probe mcp result" }] } }),
+    codexItem({ type: "McpToolCall", id: "m2", server: "s", tool: "t", result: null }),
+    codexEvent({ type: "user_message", message: "probe prompt" }),
+  ]);
+  assert.deepEqual(await outputs(path, "probe", readCodexOutput), [
+    "output probe mcp result",
+    "output probe listing",
+    "output probe script output",
+    "output probe exited with code 2",
   ]);
 });
 

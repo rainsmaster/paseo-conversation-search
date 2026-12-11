@@ -3,15 +3,22 @@ import { test } from "node:test";
 import { paramsOf, type Search, searchOf, sinceOf } from "./params.ts";
 
 test("params: defaults are left out and read back", () => {
-  const search: Search = { query: "deploy", tools: ["claude", "codex", "kimi"], period: "any", who: "all" };
+  const search: Search = { query: "deploy", tools: ["claude", "codex", "kimi"], period: "any", who: "all", folder: "", output: false };
   assert.deepEqual(paramsOf(search), { q: "deploy" });
   assert.deepEqual(searchOf(paramsOf(search)), search);
-  const narrow: Search = { query: '"release notes"', tools: ["codex"], period: "week", who: "answer" };
+  const narrow: Search = { query: '"release notes"', tools: ["codex"], period: "week", who: "answer", folder: "/Users/me/repo", output: true };
   assert.deepEqual(searchOf(paramsOf(narrow)), narrow);
 });
 
 test("params: unknown values fall back to defaults", () => {
-  assert.deepEqual(searchOf({ tools: "gemini", period: "year", who: "tool" }), { query: "", tools: ["claude", "codex", "kimi"], period: "any", who: "all" });
+  assert.deepEqual(searchOf({ tools: "gemini", period: "year", who: "tool", output: "yes" }), {
+    query: "",
+    tools: ["claude", "codex", "kimi"],
+    period: "any",
+    who: "all",
+    folder: "",
+    output: false,
+  });
   assert.deepEqual(searchOf({ tools: "kimi,claude" }).tools, ["claude", "kimi"]);
 });
 
